@@ -163,7 +163,10 @@ void launch_as(id<MTLComputeCommandEncoder> enc, const Batch& b, int64_t n, bool
   // Kernel family: a global radix, a fixed length, or the smallest radix set factoring n (p16: lengths 1 and 16);
   // the names match the FAMILY instantiations in FFT.metal
   const auto pow2_set = n == 1 || n == kFFTP16Points ? "p16" : "p2";
-  const auto set = n % 13 == 0 ? "p235713" : n % 7 == 0 ? "p2357" : n % 3 == 0 || n % 5 == 0 ? "p235" : pow2_set;
+  const auto set = n % 11 == 0 || n % 13 == 0 ? "p23571113"
+      : n % 7 == 0                            ? "p2357"
+      : n % 3 == 0 || n % 5 == 0              ? "p235"
+                                              : pow2_set;
   const auto has = [](const auto& list, int64_t v) { return std::ranges::find(list, v) != std::end(list); };
   const auto family = x.global ? "g" + std::to_string(x.global) : has(kFFTFixedSizes, n) ? std::to_string(n) : set;
 
@@ -446,7 +449,7 @@ void fft_pass(const Tensor& in, const Tensor& out, int64_t dim, int64_t n, bool 
   }
 
   // Bluestein: X = c * IFFT_M(FFT_M(x * c) * B)[:n_out], M a power of two > n_in + n_out - 1 (never 16: no kernels)
-  TORCH_CHECK_NOT_IMPLEMENTED(!wide, "MPS FFT: lengths with a prime factor of 11 or over 13 cannot span 2^31 elements");
+  TORCH_CHECK_NOT_IMPLEMENTED(!wide, "MPS FFT: lengths with a prime factor over 13 cannot span 2^31 elements");
   const auto n_in = x.n_in ? x.n_in : n;
   const auto n_out = x.n_out ? x.n_out : n;
   const bool onesided = n_in < n;
@@ -456,7 +459,7 @@ void fft_pass(const Tensor& in, const Tensor& out, int64_t dim, int64_t n, bool 
     out.narrow(dim, n / 2 + 1, (n - 1) / 2).copy_(out.narrow(dim, 1, (n - 1) / 2).flip(dim).conj());
     return;
   }
-  TORCH_CHECK_NOT_IMPLEMENTED(M < kMax, "MPS FFT: lengths with a prime factor of 11 or over 13 are limited to 2^29");
+  TORCH_CHECK_NOT_IMPLEMENTED(M < kMax, "MPS FFT: lengths with a prime factor over 13 are limited to 2^29");
   const auto c = table(Table::Chirp, n, inv), cl = onesided ? table(Table::OnesidedChirp, n, inv) : c;
   const auto B = table(onesided ? Table::MirrorFFT : Table::ChirpFFT, n, inv, M);
   // The temp's axis goes last where its transforms would otherwise span 2^31 elements

@@ -102,7 +102,7 @@ inline void bfly(thread float2* v, bool inv, constant float2* tw, uint ts) {
     v[5 * S] = t2 - u2;
     v[3 * S] = t3 + u3;
     v[4 * S] = t3 - u3;
-  } else if IF_CONSTEXPR (R == 13) {
+  } else if IF_CONSTEXPR (R == 11 || R == 13) {
     float2 s[R / 2 + 1], d[R / 2 + 1], v0 = v[0];
     for (uint j = 1; j <= R / 2; j++) {
       s[j] = v[j * S] + v[(R - j) * S];
@@ -589,7 +589,7 @@ PLAIN(INST, (kFFTMaskP2, "p2_", 0, false, int))
 CPLX(INST, (kFFTMaskP2, "p2w_", 0, false, long))
 FAMILY(PLAIN, kFFTMaskP235, "p235", 0)
 FAMILY(PLAIN, kFFTMaskP2357, "p2357", 0)
-FAMILY(PLAIN, kFFTMaskP235713, "p235713", 0)
+FAMILY(PLAIN, kFFTMaskP23571113, "p23571113", 0)
 PLAIN(INST, (kFFTMaskP16, "p16_", 0, false, int))
 CPLX(INST, (kFFTMaskP16, "p16w_", 0, false, long))
 
