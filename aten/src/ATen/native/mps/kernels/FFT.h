@@ -60,14 +60,15 @@ C10_METAL_CONSTEXPR uint32_t kFFTUnpackRadix = 1;
 #define FFT_CONTIG_SIZES(_) _(512) _(1024) _(2048) _(4096)
 
 // Radix sets of the kernel families, one bit per radix (bit 1 is length 1);
-// the host names them p16, p2, p235, p2357 and p23571113
+// the host names them p16, p2, p235, p2357, p235711 and
+// p235713; one for both 11 and 13 would slow lengths with either
 C10_METAL_CONSTEXPR uint32_t kFFTMaskP16 = (1u << 1) | (1u << 16);
 C10_METAL_CONSTEXPR uint32_t kFFTMaskP2 =
     kFFTMaskP16 | (1u << 2) | (1u << 4) | (1u << 8);
 C10_METAL_CONSTEXPR uint32_t kFFTMaskP235 = kFFTMaskP2 | (1u << 3) | (1u << 5);
 C10_METAL_CONSTEXPR uint32_t kFFTMaskP2357 = kFFTMaskP235 | (1u << 7);
-C10_METAL_CONSTEXPR uint32_t kFFTMaskP23571113 =
-    kFFTMaskP2357 | (1u << 11) | (1u << 13);
+C10_METAL_CONSTEXPR uint32_t kFFTMaskP235711 = kFFTMaskP2357 | (1u << 11);
+C10_METAL_CONSTEXPR uint32_t kFFTMaskP235713 = kFFTMaskP2357 | (1u << 13);
 // Length of the p16 family: its one radix-16 stage beats packing a real input
 C10_METAL_CONSTEXPR uint32_t kFFTP16Points = 16;
 
@@ -104,7 +105,7 @@ constexpr int kFFTFixedSizes[] = {FFT_FIXED_SIZES(FFT_LIST_ENTRY)};
 constexpr int kFFTContigSizes[] = {FFT_CONTIG_SIZES(FFT_LIST_ENTRY)};
 #undef FFT_LIST_ENTRY
 static_assert(std::ranges::all_of(kFFTRadices, [](int r) {
-  return (kFFTMaskP23571113 & (1u << r)) != 0;
+  return ((kFFTMaskP235711 | kFFTMaskP235713) & (1u << r)) != 0;
 }));
 
 constexpr int64_t kFFTMaxTwoPassPoints = int64_t{kFFTMaxPoints} * kFFTMaxPoints;

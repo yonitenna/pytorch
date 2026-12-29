@@ -16024,17 +16024,17 @@ class TestCommon(TestCase):
         self.assertEqual(torch._fft_r2c(x.real[:, :0], [-1], 0, True), torch.zeros(3, 1, dtype=x.dtype, device=device))
 
     @serialTest()
-    @parametrize("n", [1 << 16, 176400, 16 * 3**6 * 13, 3**15, 25 * 13**5, 1 << 25])
+    @parametrize("n", [1 << 16, 176400, 16 * 3**6 * 13, 2 * 11**5, 3**15, 25 * 13**5, 1 << 25])
     @largeTensorTest("4GB")
     def test_rfft_long(self, device, n):
-        # Packed four-step, global passes (packed radix 13 first), odd lengths without a two-pass split, above 2^24
+        # Packed four-step, global passes (packed radix 13 or 11 first), odd lengths without a two-pass split, above 2^24
         x = torch.randn(2, n)
         y = torch.fft.rfft(x.to(device)).cpu()
         self.assertEqual(y, torch.fft.rfft(x), atol=1e-5 * n**0.5, rtol=0)  # the default atol at the outputs' scale
         self.assertEqual(torch.fft.irfft(y.to(device), n=n).cpu(), x)
 
     @dtypes(torch.float32, torch.float16)
-    @parametrize("n", [8, 10, 32, 64, 128, 160, 200, 240, 256, 512, 640, 1024, 2048, 2401, 4095, 4096, 4099, 8190])
+    @parametrize("n", [8, 10, 32, 64, 128, 160, 200, 240, 256, 512, 640, 1024, 2048, 2401, 3080, 4004, 4095, 4096, 4099, 8190, 72765])
     @parametrize("kind", ["fft", "ifft", "rfft", "irfft"])
     @parametrize("layout", ["contiguous", "transposed", "sliced", "out"])
     def test_fft_strides(self, device, dtype, n, kind, layout):
@@ -16052,7 +16052,7 @@ class TestCommon(TestCase):
         result, tol = op(x, **kwargs), 2e-3 if dtype == torch.float16 else None  # None: the default tolerance
         self.assertEqual(result.cpu(), reference.to(result.dtype), atol=tol, rtol=tol)
 
-    @parametrize("n", [3 * 2**17, 441000, 4 * 3**10, 8 * 5**7, 2 * 7**6, 4 * 5**7, 13 * 2**17, 2**20])
+    @parametrize("n", [3 * 2**17, 441000, 4 * 3**10, 8 * 5**7, 2 * 7**6, 4 * 5**7, 11 * 2**14, 13 * 2**17, 2**20])
     @parametrize("kind", ["fft", "ifft"])
     @parametrize("dim", [0, 1])
     def test_fft_long(self, device, n, kind, dim):
