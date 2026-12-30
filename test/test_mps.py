@@ -5228,6 +5228,41 @@ for dtype, tol in {tols}.items():
         else:
             self.assertEqual(x.cpu(), torch.full((1024,), 2.0))
 
+    @parametrize("n", [5, 40000])
+    @parametrize("dtype", [torch.float32, torch.uint8, torch.complex64])
+    def test_blocking_strided_copy_from_mps(self, n, dtype):
+        # The CPU reads small strided tensors itself, larger ones are gathered on the GPU
+        x_cpu = make_tensor((n, 4), dtype=dtype, device="cpu")
+        x = x_cpu.to("mps")
+        torch.mps._sleep(int(20 * get_cycles_per_ms("mps")))
+        y = x.clone()
+
+        def check(fn):
+            self.assertEqual(fn(y).cpu(), fn(x_cpu))
+            result = fn(y).to("cpu", non_blocking=True)
+            torch.mps.synchronize()
+            self.assertEqual(result, fn(x_cpu))
+            for dst in (torch.zeros_like(fn(x_cpu)), torch.zeros_like(fn(x_cpu)).pin_memory()):
+                self.assertEqual(dst.copy_(fn(y)), fn(x_cpu))
+
+        check(lambda x: x[:, 1])
+        check(lambda x: x[1::2, 1:])
+        check(lambda x: x[:, ::2].t())
+        check(lambda x: x[2:3].expand(3, 4))
+        strided = torch.zeros(n, 8, dtype=dtype)
+        strided[:, ::2].copy_(y)
+        self.assertEqual(strided[:, ::2], x_cpu)
+        self.assertEqual(strided[:, 1::2], torch.zeros(n, 4, dtype=dtype))
+        if dtype.is_complex:
+            check(lambda x: x.real)
+            check(lambda x: x.imag[:, 1])
+            check(lambda x: x.conj())
+            check(lambda x: x[:, 1].conj())
+            check(lambda x: x[:, 1].conj().imag)
+        elif dtype.is_floating_point:
+            with self.assertRaises((RuntimeError, TypeError)):
+                y[:, 1].to("cpu", torch.float64)
+
     def test_blocking_copy_from_mps_raises_shader_errors(self):
         x = torch.zeros(4, device="mps")
         for read in (lambda t: t[0].item(), lambda t: t.cpu(), lambda t: t.tolist()):
