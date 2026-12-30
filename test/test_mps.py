@@ -8701,6 +8701,25 @@ for dtype, tol in {tols}.items():
         helper((8, 3), 0, (5, 3), (5, 3), do_add=False)
         helper((10, 3), 0, (5, 3), (5, 8), do_add=False)
 
+    @parametrize("dtype", [torch.float32, torch.half, torch.bfloat16, torch.complex64, torch.int8, torch.uint8, torch.int16, torch.int32])
+    @parametrize("run_length", [1, 9, 37, 16411])
+    def test_scatter_add_clustered_index(self, dtype, run_length):
+        # Neighboring values that share an output element are summed before the atomic add
+        n = 16411
+        clustered = torch.arange(n).div(run_length, rounding_mode="floor") % 5
+        for shape, dim in (((n,), 0), ((n, 3), 0), ((3, n), 1)):
+            index = clustered.view([n if d == dim else 1 for d in range(len(shape))]).expand(shape)
+            # Small and mostly zero integers keep the sums exact in any order
+            src = torch.randint(0 if dtype == torch.uint8 else -1, 2, shape) * (torch.randint(16, shape) == 0)
+            src = src.to(dtype)
+            out = torch.zeros([5 if d == dim else s for d, s in enumerate(shape)], dtype=dtype)
+            expected = out.scatter_add(dim, index, src)
+            out, src = out.to("mps"), src.to("mps")
+            strided_src = torch.stack([src, src], dim=-1)[..., 0]
+            for s in (src, strided_src):
+                for idx in (index.to("mps"), index.contiguous().to("mps")):
+                    self.assertEqual(out.scatter_add(dim, idx, s), expected, atol=0, rtol=0)
+
     # Test pytorch scatter_add and scatter for scalar input
     def test_scatter_add_scalar(self):
         def helper(idx_dtype=torch.int64, do_add=True):
@@ -15903,6 +15922,12 @@ class TestErrorInputs(TestCase):
                 1, torch.tensor([[4]], device=device), torch.ones(1, 1, device=device),
                 reduce="amax", include_self=True,
             )
+            torch.mps.synchronize()
+        # One bad index among values that are summed together before the atomic add.
+        index = torch.zeros(16384, dtype=torch.long, device=device)
+        index[5] = 3
+        with self.assertRaisesRegex(torch.AcceleratorError, "out of bounds"):
+            torch.zeros(3, device=device).scatter_add_(0, index, torch.ones(16384, device=device))
             torch.mps.synchronize()
 
     def test_gather_out_of_bounds(self, device):

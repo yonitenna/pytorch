@@ -1,6 +1,7 @@
 #include <c10/metal/atomic.h>
 #include <c10/metal/error.h>
 #include <c10/metal/indexing.h>
+#include <c10/metal/reduction_utils.h>
 #include <c10/metal/utils.h>
 #include <metal_stdlib>
 
@@ -123,7 +124,7 @@ kernel void scatter_set_dense_value(
 
 // Reduce modes for the atomic scatter kernels below. Selected at host-side
 // pipeline lookup via the kernel name suffix.
-enum class ScatterReduceOp { Add, Prod, Amin, Amax };
+enum class ScatterReduceOp { Add, AddCombined, Prod, Amin, Amax };
 
 template <typename T>
 inline T scatter_op_prod(T a, T b) {
@@ -149,6 +150,35 @@ struct ScatterAtomicApply<T, ScatterReduceOp::Add> {
   static inline void apply(device T* output, long out_offset, T src_val) {
     AtomicType<T>::atomic_add(
         reinterpret_cast<device AtomicType_t<T>*>(output), out_offset, src_val);
+  }
+};
+
+// Add for indices that map many neighboring values to one output element, where
+// threads contend for the same atomic. While at least 8 lanes of the SIMD-group
+// share an output element, sum them and issue one atomic add. Comparing lanes 8
+// apart first keeps spread out indices cheap.
+template <typename T>
+struct ScatterAtomicApply<T, ScatterReduceOp::AddCombined> {
+  static inline void apply(device T* output, long out_offset, T src_val) {
+    using add = ScatterAtomicApply<T, ScatterReduceOp::Add>;
+    const uint low_bits = uint(out_offset);
+    if (simd_any(low_bits == simd_shuffle_xor(low_bits, 8))) {
+      const auto key = as_type<uint2>(out_offset);
+      while (true) {
+        const bool same = all(key == simd_broadcast_first(key));
+        if (::metal::simd_sum(uint(same)) < 8) {
+          break;
+        }
+        if (same) {
+          const T sum = T(c10::metal::simd_sum(opmath_t<T>(src_val)));
+          if (simd_is_first()) {
+            add::apply(output, out_offset, sum);
+          }
+          return;
+        }
+      }
+    }
+    add::apply(output, out_offset, src_val);
   }
 };
 
@@ -587,6 +617,16 @@ REGISTER_SCATTER_OPS_SET_ADD(long);
 REGISTER_SCATTER_AMIN_AMAX_DTYPE(long);
 REGISTER_SCATTER_OPS_SET_ADD(float2);
 REGISTER_SCATTER_OPS_SET_ADD(half2);
+
+// Not for int, which has a fast atomic_add, nor for long and bool.
+REGISTER_SCATTER_REDUCE_FOR_OP(float, add_combined, AddCombined);
+REGISTER_SCATTER_REDUCE_FOR_OP(half, add_combined, AddCombined);
+REGISTER_SCATTER_REDUCE_FOR_OP(bfloat, add_combined, AddCombined);
+REGISTER_SCATTER_REDUCE_FOR_OP(short, add_combined, AddCombined);
+REGISTER_SCATTER_REDUCE_FOR_OP(char, add_combined, AddCombined);
+REGISTER_SCATTER_REDUCE_FOR_OP(uchar, add_combined, AddCombined);
+REGISTER_SCATTER_REDUCE_FOR_OP(float2, add_combined, AddCombined);
+REGISTER_SCATTER_REDUCE_FOR_OP(half2, add_combined, AddCombined);
 
 REGISTER_SCATTER_REDUCE_STRIDED(float, long, add, Add, true);
 REGISTER_SCATTER_REDUCE_STRIDED(float, long, prod, Prod, true);
