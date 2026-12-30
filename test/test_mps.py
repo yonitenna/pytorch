@@ -2713,6 +2713,66 @@ for dtype, tol in {tols}.items():
         attn_scores = torch.rand(48, 25, 1024, 1024, device=device)
         attn_scores.masked_fill_(mask_bool, 0)
 
+    @parametrize("n", [1, 7, 500, 5000])
+    @parametrize("dtype", [torch.float32, torch.float16, torch.int64, torch.bool, torch.complex64])
+    def test_mask_indexing_sizes(self, n, dtype):
+        # Small masks are expanded on the CPU
+        x_cpu = make_tensor((n, 3), dtype=dtype, device="cpu")
+        mask_cpu = make_tensor((n, 3), dtype=torch.bool, device="cpu")
+        x, mask = x_cpu.to("mps"), mask_cpu.to("mps")
+
+        def check(fn):
+            expected = fn(x_cpu, mask_cpu)
+            for _ in range(2):  # the second one has nothing to wait for
+                self.assertEqual(fn(x, mask), expected)
+
+        check(lambda x, m: x[m])
+        check(lambda x, m: x[m[:, 0]])
+        check(lambda x, m: x[:, m[0]])
+        check(lambda x, m: x[m[:, 0], 1])
+        check(lambda x, m: x.t()[m.t()])
+        check(lambda x, m: x[::2][m[::2]])
+        check(lambda x, m: x[m & False])
+        check(lambda x, m: x[:, 0].masked_select(m[:, 0]))
+        check(lambda x, m: x.masked_select(m[:, :1]))
+        check(lambda x, m: m.nonzero())
+        check(lambda x, m: torch.where(m)[1])
+        check(lambda x, m: m[0, 0].nonzero())
+        if dtype.is_complex:
+            check(lambda x, m: x.conj()[m])
+            check(lambda x, m: x.conj().imag[m])
+        out = torch.empty(0, dtype=dtype, device="mps")
+        self.assertEqual(torch.masked_select(x, mask, out=out), x_cpu[mask_cpu])
+        self.assertEqual(torch.nonzero(mask, out=torch.empty(0, dtype=torch.long, device="mps")), mask_cpu.nonzero())
+
+    def test_small_mask_indexing_after_queued_work(self):
+        x = torch.arange(1024.0, device="mps")
+        torch.mps.synchronize()
+        torch.mps._sleep(int(50 * get_cycles_per_ms("mps")))
+        y = x * 2
+        z = y[y >= 2000]
+        y.zero_()
+        self.assertEqual(z, torch.arange(2000.0, 2048, 2))
+        torch.mps.synchronize()
+        z = x[x > 1000]
+        self.assertTrue(torch.mps.current_stream().query())  # nothing is queued after the wait for the mask
+        self.assertEqual(z, torch.arange(1001.0, 1024))
+        self.assertEqual(y[y == 0].numel(), 1024)
+
+    def test_small_mask_indexing_grad_and_errors(self):
+        x = torch.arange(6.0, device="mps").view(2, 3).requires_grad_()
+        (x[x > 2] * 3).sum().backward()
+        self.assertEqual(x.grad, torch.tensor([[0.0, 0, 0], [3, 3, 3]]))
+        x = x.detach()
+        with self.assertRaisesRegex(IndexError, "The shape of the mask"):
+            x[torch.ones(3, dtype=torch.bool, device="mps")]
+        with self.assertRaisesRegex(IndexError, "too many indices"):
+            x[torch.ones(2, 3, 1, dtype=torch.bool, device="mps")]
+        with self.assertWarnsRegex(UserWarning, "torch.uint8 is now deprecated"):
+            self.assertEqual(x[(x > 2).byte()], torch.tensor([3.0, 4, 5]))
+        with self.assertRaisesRegex(RuntimeError, "out of bounds"):
+            x[torch.tensor([5], device="mps")].cpu()
+
     def test_masked_fill__non_contiguous(self):
         shape = (3, 5)
 
