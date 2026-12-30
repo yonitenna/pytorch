@@ -1047,6 +1047,17 @@ Tensor& _index_put_impl_(
       at::assert_no_overlap(self, *index);
     }
   }
+  // On MPS, masked_fill_ takes a value of self's dtype without reading it on
+  // the host, while expanding the mask below has to wait for the GPU.
+  if (self.is_mps() && value_.is_mps() && !accumulate && has_defined_indices &&
+      value_.numel() == 1 && value_.dim() <= 1 &&
+      value_.scalar_type() == self.scalar_type()) {
+    auto [can_dispatch, mask] =
+        at::indexing::impl::canDispatchToMaskedFill(self, indices);
+    if (can_dispatch && mask.scalar_type() == kBool) {
+      return self.masked_fill_(mask, value_.reshape({}));
+    }
+  }
   if (!has_defined_indices) {
     // An undefined index is a full slice (`:`) placeholder, so indexing
     // with no defined indices selects the whole tensor. The index kernels
