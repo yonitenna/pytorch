@@ -216,6 +216,42 @@ static std::pair<id<MTLBuffer>, NSUInteger> buffer_with_offset_from_tensor(const
   return {buffer, static_cast<NSUInteger>(uintptr_t(host) - uintptr_t(alignedPtr))};
 }
 
+// Copies into and out of the same pinned memory run in order on the GPU, so an unfinished one has to come before a copy
+// by the CPU
+static bool gpu_uses_pinned_memory(const Tensor& cpu_tensor) {
+  void* pinned = getMPSPinnedMTLBuffer(cpu_tensor.storage().data());
+  return pinned && getIMPSAllocator()->getSharedBufferPtr(pinned).second != 1;
+}
+
+// Waits for the stream like a blocking blit does, then reads a small src from the CPU instead of encoding the blit. If
+// all work has already finished, there is nothing to wait for either.
+static bool try_copy_from_mps_on_cpu(const Tensor& dst, const Tensor& src) {
+  constexpr size_t kMaxBytes = 8 << 20; // The GPU copies into pinned memory faster from 16 MB
+  if (src.nbytes() > kMaxBytes || getMPSProfiler().isCopyProfilingEnabled()) {
+    return false;
+  }
+  MPSStream* stream = getCurrentMPSStream();
+  dispatch_sync_with_rethrow(stream->queue(), ^() {
+    @autoreleasepool {
+      stream->synchronize(SyncType::COMMIT_AND_WAIT);
+    }
+  });
+  // Metal may overlap command buffers of one queue, so an earlier one can still be writing src after the wait. It
+  // retains src until it completes. Leave that case to the blit, which Metal orders after the write.
+  const auto [ptr, retain_count] = getIMPSAllocator()->getSharedBufferPtr(getMTLBufferStorage(src));
+  if (!ptr || retain_count != 1 || gpu_uses_pinned_memory(dst)) {
+    return false;
+  }
+  // With nothing to wait for, synchronize() does not look for errors that a command buffer has reported late
+  dispatch_sync_with_rethrow(stream->queue(), ^() {
+    stream->checkLastError();
+  });
+  // dst may alias src, as pinned memory is an MPS buffer too
+  std::memmove(
+      dst.mutable_data_ptr(), static_cast<const char*>(ptr) + src.storage_offset() * src.itemsize(), src.nbytes());
+  return true;
+}
+
 static at::Tensor& copy_from_mps_(at::Tensor& dst_, const at::Tensor& src_, bool non_blocking) {
   MPSStream* stream = getCurrentMPSStream();
   Tensor dst = dst_;
@@ -231,6 +267,9 @@ static at::Tensor& copy_from_mps_(at::Tensor& dst_, const at::Tensor& src_, bool
   // so a conj/neg difference between the two sides has to be resolved by the gather instead.
   const bool sameBits = src_.is_conj() == dst_.is_conj() && src_.is_neg() == dst_.is_neg();
   const bool direct_copy = dst_.strides() == src_.strides() && is_dense_in_storage(src_) && sameBits;
+  if (direct_copy && !non_blocking && src_.dtype() == dst_.dtype() && try_copy_from_mps_on_cpu(dst_, src_)) {
+    return dst_;
+  }
   if (!direct_copy) {
     dst = at::empty_like(dst_, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
     // The host-side copy out of the temporary at the end reads it on the CPU right away, so the GPU
@@ -327,14 +366,8 @@ static bool try_copy_to_mps_on_cpu(const Tensor& dst, const Tensor& src) {
   if (src.nbytes() > kMaxBytes || getMPSProfiler().isCopyProfilingEnabled()) {
     return false;
   }
-  auto* allocator = getIMPSAllocator();
-  // Copies into and out of the same pinned memory run in order on the GPU, so an unfinished one has to come first
-  if (void* pinned = getMPSPinnedMTLBuffer(src.storage().data());
-      pinned && allocator->getSharedBufferPtr(pinned).second != 1) {
-    return false;
-  }
-  const auto [ptr, retain_count] = allocator->getSharedBufferPtr(getMTLBufferStorage(dst));
-  if (!ptr || retain_count != 1) {
+  const auto [ptr, retain_count] = getIMPSAllocator()->getSharedBufferPtr(getMTLBufferStorage(dst));
+  if (!ptr || retain_count != 1 || gpu_uses_pinned_memory(src)) {
     return false;
   }
   std::memcpy(static_cast<char*>(const_cast<void*>(ptr)) + dst.storage_offset() * dst.itemsize(),
