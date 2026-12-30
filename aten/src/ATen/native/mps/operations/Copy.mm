@@ -236,8 +236,7 @@ static bool try_copy_from_mps_on_cpu(const Tensor& dst, const Tensor& src) {
       stream->synchronize(SyncType::COMMIT_AND_WAIT);
     }
   });
-  // Metal may overlap command buffers of one queue, so an earlier one can still be writing src after the wait. It
-  // retains src until it completes. Leave that case to the blit, which Metal orders after the write.
+  // Leave memory that something else still uses to the blit
   const auto [ptr, retain_count] = getIMPSAllocator()->getSharedBufferPtr(getMTLBufferStorage(src));
   if (!ptr || retain_count != 1 || gpu_uses_pinned_memory(dst)) {
     return false;
