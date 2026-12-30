@@ -31,6 +31,8 @@
 #include <ATen/NativeFunctions.h>
 #else
 #include <ATen/native/IndexKernel.h>
+#include <ATen/ops/aminmax.h>
+#include <ATen/ops/from_blob.h>
 #include <ATen/ops/index.h>
 #include <ATen/ops/index_add_native.h>
 #include <ATen/ops/index_copy_native.h>
@@ -144,8 +146,50 @@ static void dispatch_index_kernel(TensorIteratorBase& iter,
   });
 }
 
+// Indexing with a mask has to wait for the GPU to learn the size of the result. For small masks, finding the indices
+// and gathering the elements on the CPU afterwards is faster than doing it on the GPU.
+constexpr int64_t kMaxCpuMaskNumel = 8192;
+// Up to here, a gather on the CPU takes no longer than encoding one for the GPU
+constexpr int64_t kMaxCpuGatherNumel = 2048;
+
+// Gathers a few elements in shared memory if no GPU work uses the tensors, which is the case after the wait for a mask.
+// The next mask then does not have to wait for this work.
+static bool try_index_on_cpu(TensorIteratorBase& iter, IntArrayRef index_size, IntArrayRef index_stride) {
+  if (iter.numel() == 0 || iter.numel() > kMaxCpuGatherNumel || isFloat8Type(iter.tensor_base(0).scalar_type())) {
+    return false;
+  }
+  c10::SmallVector<Tensor, 4> host;
+  for (const auto i : c10::irange(iter.ntensors())) {
+    const auto& t = iter.tensor_base(i);
+    const auto [ptr, retain_count] = getIMPSAllocator()->getSharedBufferPtr(getMTLBufferStorage(t));
+    if (!ptr || retain_count != 1) {
+      return false;
+    }
+    host.push_back(at::from_blob(static_cast<char*>(const_cast<void*>(ptr)) + t.storage_offset() * t.itemsize(),
+                                 t.sizes(),
+                                 t.strides(),
+                                 t.scalar_type()));
+  }
+  auto config = TensorIteratorConfig();
+  config.set_check_mem_overlap(false).check_all_same_dtype(false).resize_outputs(false);
+  config.add_output(host[0]).add_const_input(host[1]);
+  for (const auto i : c10::irange(index_size.size())) {
+    const auto [min, max] = at::aminmax(host[i + 2]);
+    if (min.item<int64_t>() < -index_size[i] || max.item<int64_t>() >= index_size[i]) {
+      return false; // the GPU kernel reports the error
+    }
+    config.add_const_input(host[i + 2]);
+  }
+  auto cpu_iter = config.build();
+  index_stub(kCPU, cpu_iter, index_size, index_stride);
+  return true;
+}
+
 static void index_kernel_mps(TensorIteratorBase& iter, IntArrayRef index_size, IntArrayRef index_stride) {
   validateInputData(iter, index_size, index_stride, "index.Tensor_out");
+  if (try_index_on_cpu(iter, index_size, index_stride)) {
+    return;
+  }
   dispatch_index_kernel(
       iter, index_size, index_stride, fmt::format("index_select_{}", getBitSizeString(iter.tensor_base(0))));
 }
@@ -318,6 +362,14 @@ static void nonzero_impl_mps(const Tensor& self, Tensor& out_, std::optional<int
               max_elements ? "nonzero_static" : "nonzero",
               ": Expected out tensor to have scalar type Long but got scalar type ",
               out_.scalar_type());
+
+  if (!max_elements && self.scalar_type() == kBool && self.numel() <= kMaxCpuMaskNumel) {
+    // nonzero may give the columns first, which would need the GPU to reorder
+    const Tensor indices = at::nonzero(self.cpu()).clone(at::MemoryFormat::Contiguous);
+    at::native::resize_output(out_, indices.sizes());
+    out_.copy_(indices);
+    return;
+  }
 
   Tensor input = self.contiguous();
   const int64_t nDim = self.dim();
