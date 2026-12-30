@@ -2713,6 +2713,52 @@ for dtype, tol in {tols}.items():
         attn_scores = torch.rand(48, 25, 1024, 1024, device=device)
         attn_scores.masked_fill_(mask_bool, 0)
 
+    @parametrize("dtype", [torch.float32, torch.float16, torch.int64, torch.uint8, torch.bool, torch.complex64])
+    def test_masked_fill_tensor_value(self, dtype):
+        x_cpu = make_tensor((6, 8), dtype=dtype, device="cpu")
+        mask_cpu = make_tensor((6, 8), dtype=torch.bool, device="cpu")
+        values_cpu = make_tensor((5,), dtype=dtype, device="cpu")
+        x, mask, values = x_cpu.to("mps"), mask_cpu.to("mps"), values_cpu.to("mps")
+
+        def check(fn):
+            a, b = x_cpu.clone(), x.clone()
+            fn(a, mask_cpu, values_cpu)
+            fn(b, mask, values)
+            self.assertEqual(b, a)
+
+        check(lambda x, m, v: x.masked_fill_(m, v[0]))
+        check(lambda x, m, v: x.masked_fill_(m, v[3]))  # an offset, unaligned for small dtypes
+        check(lambda x, m, v: x.masked_fill_(m[0], v[1]))  # broadcast mask
+        check(lambda x, m, v: x.t().masked_fill_(m.t(), v[1]))
+        check(lambda x, m, v: x[:, ::2].masked_fill_(m[:, 1::2], v[2]))
+        check(lambda x, m, v: x.masked_fill_(m, x[0, 0]))  # the value is an element of the tensor
+        check(lambda x, m, v: x.masked_fill_(m, x[2, 3]))
+        check(lambda x, m, v: x[:0].masked_fill_(m[:0], v[0]))
+        self.assertEqual(x.masked_fill(mask, values[1]), x_cpu.masked_fill(mask_cpu, values_cpu[1]))
+        if dtype.is_complex:
+            check(lambda x, m, v: x.masked_fill_(m, v[1].conj()))
+            check(lambda x, m, v: x.conj().masked_fill_(m, v[1]))
+            check(lambda x, m, v: x.imag.masked_fill_(m, v[1].conj().imag))
+
+    def test_masked_fill_tensor_value_of_other_dtype(self):
+        mask = torch.tensor([True, False], device="mps")
+        x = torch.zeros(2, dtype=torch.int8, device="mps")
+        self.assertEqual(x.masked_fill(mask, torch.tensor(3.7, device="mps")), torch.tensor([3, 0], dtype=torch.int8))
+        with self.assertRaisesRegex(RuntimeError, "without overflow"):
+            x.masked_fill_(mask, torch.tensor(300, device="mps"))
+        with self.assertRaisesRegex(RuntimeError, "0-dimensional value tensor"):
+            x.masked_fill_(mask, torch.ones(1, dtype=torch.int8, device="mps"))
+
+    def test_masked_fill_tensor_value_does_not_wait(self):
+        x, value = torch.zeros(1024, device="mps"), torch.tensor(2.0, device="mps")
+        torch.mps.synchronize()
+        torch.mps._sleep(int(100 * get_cycles_per_ms("mps")))
+        event = torch.mps.Event()
+        event.record()
+        x.masked_fill_(x == 0, value + 1)
+        self.assertFalse(event.query())
+        self.assertEqual(x, torch.full_like(x, 3))
+
     def test_masked_fill__non_contiguous(self):
         shape = (3, 5)
 
