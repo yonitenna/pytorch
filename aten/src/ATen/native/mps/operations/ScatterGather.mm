@@ -202,6 +202,16 @@ static void scatter_reduce_metal(const Tensor& self,
   const bool use_dense =
       !serial && can_use_dense_scatter(self, index, dim) && src.is_contiguous() && src.sizes() == index.sizes();
   const int64_t dispatch_total = serial ? total / index.size(dim) : total;
+  // Combining adds pays off when many neighboring threads hit the same output
+  // element. That needs dim to vary fastest in the kernel's dispatch order. The
+  // cutoffs keep small inputs and spread out indices on the plain kernel.
+  const bool dim_varies_fastest = use_dense ? dense_inner_size(self, dim) == 1 : dim == 0;
+  const bool has_combined_add = self.is_floating_point() || self.is_complex() ||
+      (self.element_size() < 4 && self.scalar_type() != ScalarType::Bool);
+  if (op == "add" && !serial && has_combined_add && dim_varies_fastest && total >= 16384 &&
+      index.size(dim) >= 256 * output_dim_size) {
+    op = "add_combined";
+  }
   // Signed int64 amin/amax needs an encode/decode bracket so signed ordering
   // maps onto the unsigned atomic_min/max Metal exposes. Requires contiguous
   // self so we can sweep it as a flat ulong buffer. The ulong atomic_min/max
