@@ -5156,6 +5156,31 @@ for dtype, tol in {tols}.items():
             x = idle.copy_(new)
         self.assertEqual(x, torch.full_like(x, 3))
 
+    @parametrize("case", ["index", "foreach", "fused"])
+    def test_blocking_copy_to_mps_used_through_argument_buffer(self, case):
+        # These kernels get some tensors by address, not with setBuffer. Queued work must keep them in use all the same
+        idx, x = torch.arange(4096, device="mps"), torch.arange(4096.0, device="mps")
+        params = [torch.nn.Parameter(torch.ones(4096, device="mps")) for _ in range(3)]
+        grads = [torch.full((4096,), 2.0, device="mps") for _ in params]
+        for p, g in zip(params, grads):
+            p.grad = g
+        opt = torch.optim.SGD(params, lr=0.5, fused=True)
+        torch.mps.synchronize()
+        torch.mps._sleep(int(50 * get_cycles_per_ms("mps")))
+        if case == "index":
+            y = x[idx]
+            idx.copy_(torch.zeros(4096, dtype=torch.long))
+            self.assertEqual(y, torch.arange(4096.0))
+        elif case == "foreach":
+            sums = [torch.ones(4096, device="mps") for _ in grads]
+            torch._foreach_add_(sums, grads)
+            grads[1].copy_(torch.full((4096,), 50.0))
+            self.assertEqual(sums[1], torch.full((4096,), 3.0))
+        else:
+            opt.step()
+            grads[1].copy_(torch.full((4096,), 50.0))
+            self.assertEqual(params[1], torch.zeros(4096))
+
     def test_small_blocking_copy_to_mps_does_not_wait(self):
         x = torch.zeros(4096, device="mps")
         torch.mps.synchronize()
