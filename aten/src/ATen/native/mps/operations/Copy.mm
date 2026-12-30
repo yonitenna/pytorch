@@ -319,6 +319,30 @@ static at::Tensor& copy_from_mps_(at::Tensor& dst_, const at::Tensor& src_, bool
   return dst_;
 }
 
+// Writes a small blocking copy into dst's memory from the CPU, which neither encodes GPU work nor waits for any.
+// A command buffer retains the buffers it uses until it completes, on any stream, so a buffer that only the allocator
+// retains has no encoded or running work. The allocator reuses memory for other buffers by the same rule.
+static bool try_copy_to_mps_on_cpu(const Tensor& dst, const Tensor& src) {
+  constexpr size_t kMaxBytes = 1 << 20; // The GPU copies faster from tens of MB
+  if (src.nbytes() > kMaxBytes || getMPSProfiler().isCopyProfilingEnabled()) {
+    return false;
+  }
+  auto* allocator = getIMPSAllocator();
+  // Copies into and out of the same pinned memory run in order on the GPU, so an unfinished one has to come first
+  if (void* pinned = getMPSPinnedMTLBuffer(src.storage().data());
+      pinned && allocator->getSharedBufferPtr(pinned).second != 1) {
+    return false;
+  }
+  const auto [ptr, retain_count] = allocator->getSharedBufferPtr(getMTLBufferStorage(dst));
+  if (!ptr || retain_count != 1) {
+    return false;
+  }
+  std::memcpy(static_cast<char*>(const_cast<void*>(ptr)) + dst.storage_offset() * dst.itemsize(),
+              src.const_data_ptr(),
+              src.nbytes());
+  return true;
+}
+
 // Copies tensor from cpu to mps backed by identical strided-contiguous data
 static void copy_to_mps_stride_contig(at::Tensor& dst, const at::Tensor& src, bool non_blocking) {
   MPSStream* stream = getCurrentMPSStream();
@@ -327,6 +351,9 @@ static void copy_to_mps_stride_contig(at::Tensor& dst, const at::Tensor& src, bo
   const size_t size_to_copy = src.nbytes();
 
   TORCH_INTERNAL_ASSERT(src.dtype() == dst.dtype() && src.strides() == dst.strides() && is_dense_in_storage(src));
+  if (!non_blocking && try_copy_to_mps_on_cpu(dst, src)) {
+    return;
+  }
 
   @autoreleasepool {
     auto [sourceBuffer, sourceOffset] = buffer_with_offset_from_tensor(src, size_to_copy, non_blocking);
