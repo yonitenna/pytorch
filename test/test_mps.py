@@ -2759,6 +2759,47 @@ for dtype, tol in {tols}.items():
         self.assertFalse(event.query())
         self.assertEqual(x, torch.full_like(x, 3))
 
+    @parametrize("dtype", [torch.float32, torch.uint8, torch.bool, torch.complex64])
+    def test_masked_assignment_of_tensor_value(self, dtype):
+        x_cpu = make_tensor((6, 8), dtype=dtype, device="cpu")
+        mask_cpu = make_tensor((6, 8), dtype=torch.bool, device="cpu")
+        values_cpu = make_tensor((5,), dtype=dtype, device="cpu")
+        x, mask, values = x_cpu.to("mps"), mask_cpu.to("mps"), values_cpu.to("mps")
+
+        def check(fn):
+            a, b = x_cpu.clone(), x.clone()
+            fn(a, mask_cpu, values_cpu)
+            fn(b, mask, values)
+            self.assertEqual(b, a)
+
+        check(lambda x, m, v: x.__setitem__(m, v[3]))
+        check(lambda x, m, v: x.__setitem__(m, v[1:2]))
+        check(lambda x, m, v: x.__setitem__(m[:, 0], v[1]))  # whole rows
+        check(lambda x, m, v: x.__setitem__((slice(None), m[0]), v[1]))  # whole columns
+        check(lambda x, m, v: x[:, ::2].__setitem__(m[:, 1::2], v[2]))
+        check(lambda x, m, v: x.index_put_((m,), v[1]))
+        check(lambda x, m, v: x.__setitem__(m & False, v[1]))
+
+    def test_masked_assignment_of_tensor_value_errors(self):
+        x, value = torch.zeros(4, 3, device="mps"), torch.tensor(2.0, device="mps")
+        mask = torch.ones(4, 3, dtype=torch.bool, device="mps")
+        with self.assertRaisesRegex(IndexError, "The shape of the mask"):
+            x[mask[:3]] = value
+        with self.assertRaisesRegex(RuntimeError, "Index put requires the source and destination dtypes match"):
+            x.index_put_((mask,), value.half())
+        with self.assertRaisesRegex(RuntimeError, "single memory location"):
+            x[mask] = x[0, 0]
+
+    def test_masked_assignment_of_tensor_value_does_not_wait(self):
+        x, value = torch.zeros(1024, device="mps"), torch.tensor(2.0, device="mps")
+        torch.mps.synchronize()
+        torch.mps._sleep(int(100 * get_cycles_per_ms("mps")))
+        event = torch.mps.Event()
+        event.record()
+        x[x == 0] = value + 1
+        self.assertFalse(event.query())
+        self.assertEqual(x, torch.full_like(x, 3))
+
     def test_masked_fill__non_contiguous(self):
         shape = (3, 5)
 
