@@ -5164,6 +5164,78 @@ for dtype, tol in {tols}.items():
         self.assertFalse(torch.mps.current_stream().query())
         self.assertEqual(x, torch.ones_like(x))
 
+    @parametrize("dtype", [torch.float32, torch.bool, torch.int8, torch.complex64])
+    def test_blocking_copy_from_mps_after_queued_work(self, dtype):
+        # The CPU reads small tensors itself once the stream has finished
+        expected = make_tensor((64, 33), dtype=dtype, device="cpu")
+        x = expected.to("mps")
+        torch.mps._sleep(int(50 * get_cycles_per_ms("mps")))
+        y = x.clone()
+        for _ in range(2):  # the second read has nothing to wait for
+            self.assertEqual(y.cpu(), expected)
+            self.assertEqual(y[3:, 1:].cpu(), expected[3:, 1:])
+            self.assertEqual(y[5].cpu(), expected[5])
+            self.assertEqual(y.t().cpu(), expected.t())
+            self.assertEqual(y[7, 5].item(), expected[7, 5].item())
+        if dtype.is_complex:
+            self.assertEqual(y.conj().cpu(), expected.conj())
+            self.assertEqual(y.conj().imag.cpu(), expected.conj().imag)
+        # The result does not alias the MPS memory
+        host = y.cpu()
+        y.zero_()
+        torch.mps.synchronize()
+        self.assertEqual(host, expected)
+
+    def test_blocking_copy_from_mps_other_stream(self):
+        # The current stream waits for the event, so the copy waits for the work of the other stream
+        s = torch.mps.Stream()
+        x = torch.zeros(4096, device="mps")
+        torch.mps.synchronize()
+        with torch.mps.stream(s):
+            torch.mps._sleep(int(50 * get_cycles_per_ms("mps")))
+            x.add_(1)
+        event = torch.Event("mps")
+        event.record(s)
+        event.wait(torch.mps.current_stream())
+        self.assertEqual(x.cpu(), torch.ones(4096))
+
+    @parametrize("error", [False, True])
+    def test_blocking_copy_from_mps_after_overlapped_work(self, error):
+        # Metal may run the command buffer that a copy waits for while an earlier one still writes the source
+        lib = torch.mps.compile_shader("""
+            #include <c10/metal/error.h>
+            kernel void slow_write(device float* x, constant uint& n, constant bool& fail,
+                                   device c10::metal::ErrorMessages* error_buf, uint idx [[thread_position_in_grid]]) {
+                uint v = idx;
+                for (uint i = 0; i < n; i++) {
+                    v = v * 1664525u + 1013904223u;
+                }
+                x[idx] = v == 1 ? 3.0 : 2.0;
+                if (fail && idx == 0) {
+                    TORCH_REPORT_ERROR(error_buf, "Slow write failed");
+                }
+            }
+        """)
+        other = torch.ones(1 << 20, device="mps")  # in another heap than x, so that Metal does not order their work
+        x = torch.zeros(1024, device="mps")
+        torch.mps.synchronize()
+        lib.slow_write(x, int(50 * get_cycles_per_ms("mps")), error, error_buf_idx=3)
+        torch.mps.current_stream().query()  # commits
+        other.add_(1)
+        if error:
+            with self.assertRaisesRegex(RuntimeError, "Slow write failed"):
+                x.cpu()
+        else:
+            self.assertEqual(x.cpu(), torch.full((1024,), 2.0))
+
+    def test_blocking_copy_from_mps_raises_shader_errors(self):
+        x = torch.zeros(4, device="mps")
+        for read in (lambda t: t[0].item(), lambda t: t.cpu(), lambda t: t.tolist()):
+            y = x[torch.tensor([7], device="mps")]
+            with self.assertRaisesRegex(RuntimeError, "out of bounds|out of range"):
+                read(y)
+            self.assertEqual(x.cpu(), torch.zeros(4))  # the error is raised once
+
     @parametrize("non_blocking", [False, True])
     def test_copy_from_mps_to_strided_cpu(self, non_blocking):
         # Regression test for https://github.com/pytorch/pytorch/issues/208620
