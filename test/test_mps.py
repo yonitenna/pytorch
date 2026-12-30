@@ -5130,6 +5130,65 @@ for dtype, tol in {tols}.items():
                 torch.mps.synchronize()
                 self.assertEqual(a.cpu(), torch.arange(256, dtype=dtype))
 
+    @parametrize("case", ["dst_read", "dst_written", "dst_recycled", "src_written"])
+    def test_blocking_copy_to_mps_after_queued_work(self, case):
+        # The CPU writes small blocking copies itself, but only into memory that no queued GPU work uses
+        x, idle, new = torch.ones(4096, device="mps"), torch.ones(4096, device="mps"), torch.full((4096,), 3.0, pin_memory=True)
+        torch.mps.synchronize()
+        torch.mps._sleep(int(50 * get_cycles_per_ms("mps")))
+        if case == "dst_read":
+            y = x + 1
+            x.copy_(new)
+            self.assertEqual(y, torch.full_like(y, 2))
+        elif case == "dst_written":
+            x.add_(1)
+            x[1:].copy_(new[1:])
+            self.assertEqual(x[0], 2)
+            x = x[1:]
+        elif case == "dst_recycled":
+            y = x + 1
+            del x
+            x = torch.stack([new.to("mps") for _ in range(8)])
+            self.assertEqual(y, torch.full_like(y, 2))
+        else:
+            new.zero_()
+            new.copy_(x + 2, non_blocking=True)
+            x = idle.copy_(new)
+        self.assertEqual(x, torch.full_like(x, 3))
+
+    @parametrize("case", ["index", "foreach", "fused"])
+    def test_blocking_copy_to_mps_used_through_argument_buffer(self, case):
+        # These kernels get some tensors by address, not with setBuffer. Queued work must keep them in use all the same
+        idx, x = torch.arange(4096, device="mps"), torch.arange(4096.0, device="mps")
+        params = [torch.nn.Parameter(torch.ones(4096, device="mps")) for _ in range(3)]
+        grads = [torch.full((4096,), 2.0, device="mps") for _ in params]
+        for p, g in zip(params, grads):
+            p.grad = g
+        opt = torch.optim.SGD(params, lr=0.5, fused=True)
+        torch.mps.synchronize()
+        torch.mps._sleep(int(50 * get_cycles_per_ms("mps")))
+        if case == "index":
+            y = x[idx]
+            idx.copy_(torch.zeros(4096, dtype=torch.long))
+            self.assertEqual(y, torch.arange(4096.0))
+        elif case == "foreach":
+            sums = [torch.ones(4096, device="mps") for _ in grads]
+            torch._foreach_add_(sums, grads)
+            grads[1].copy_(torch.full((4096,), 50.0))
+            self.assertEqual(sums[1], torch.full((4096,), 3.0))
+        else:
+            opt.step()
+            grads[1].copy_(torch.full((4096,), 50.0))
+            self.assertEqual(params[1], torch.zeros(4096))
+
+    def test_small_blocking_copy_to_mps_does_not_wait(self):
+        x = torch.zeros(4096, device="mps")
+        torch.mps.synchronize()
+        torch.mps._sleep(int(100 * get_cycles_per_ms("mps")))
+        x.copy_(torch.ones(4096))
+        self.assertFalse(torch.mps.current_stream().query())
+        self.assertEqual(x, torch.ones_like(x))
+
     @parametrize("non_blocking", [False, True])
     def test_copy_from_mps_to_strided_cpu(self, non_blocking):
         # Regression test for https://github.com/pytorch/pytorch/issues/208620
@@ -5149,8 +5208,8 @@ for dtype, tol in {tols}.items():
     def test_blocking_storage_copy_with_pyobj(self):
         # Hangs if the blocking CPU->MPS copy path captures a Python-wrapped src storage
         for _ in range(50):
-            src_cpu = torch.empty(1_000_000, dtype=torch.uint8).untyped_storage()
-            dst_mps = torch.empty(1_000_000, dtype=torch.uint8, device="mps").untyped_storage()
+            src_cpu = torch.empty(2_000_000, dtype=torch.uint8).untyped_storage()
+            dst_mps = torch.empty(2_000_000, dtype=torch.uint8, device="mps").untyped_storage()
             dst_mps.copy_(src_cpu, non_blocking=False)
 
     def test_synchronize_releases_gil_with_async_copy(self):
