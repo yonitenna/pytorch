@@ -934,7 +934,9 @@ TORCH_IMPL_FUNC(index_reduce_mps_out)
   }
 }
 
-Tensor& masked_fill__mps(Tensor& self, const Tensor& mask, const Scalar& value) {
+// Fills with a Scalar, or with a 0-dim MPS tensor of self's dtype, which the kernels read themselves
+template <typename V>
+static Tensor& masked_fill_mps_impl(Tensor& self, const Tensor& mask, const V& value) {
   using namespace mps;
 
   if (self.numel() == 0 || mask.numel() == 0) {
@@ -959,17 +961,23 @@ Tensor& masked_fill__mps(Tensor& self, const Tensor& mask, const Scalar& value) 
   dispatch_sync_with_rethrow(stream->queue(), ^() {
     @autoreleasepool {
       auto computeEncoder = stream->commandEncoder();
-      auto mpsScalar = getMPSScalar(value, self.scalar_type());
+      const auto fill_value = [&] {
+        if constexpr (std::is_same_v<V, Scalar>) {
+          return getMPSScalar(value, self.scalar_type());
+        } else {
+          return value;
+        }
+      }();
       [computeEncoder setComputePipelineState:fillPSO];
       if (is_dense) {
-        mtl_setArgs(computeEncoder, self, *b_mask, mpsScalar);
+        mtl_setArgs(computeEncoder, self, *b_mask, fill_value);
       } else if (is_dense_broadcast) {
-        mtl_setArgs(computeEncoder, self, mask, mpsScalar, mask.numel());
+        mtl_setArgs(computeEncoder, self, mask, fill_value, mask.numel());
       } else {
         mtl_setArgs(computeEncoder,
                     self,
                     *b_mask,
-                    mpsScalar,
+                    fill_value,
                     self.sizes(),
                     self.strides(),
                     b_mask->strides(),
@@ -994,12 +1002,22 @@ Tensor& masked_fill__mps(Tensor& self, const Tensor& mask, const Scalar& value) 
   return self;
 }
 
+Tensor& masked_fill__mps(Tensor& self, const Tensor& mask, const Scalar& value) {
+  return masked_fill_mps_impl(self, mask, value);
+}
+
 Tensor& masked_fill__mps(Tensor& self, const Tensor& mask, const Tensor& value) {
   TORCH_CHECK(value.dim() == 0,
               "masked_fill_ only supports a 0-dimensional value tensor, but got tensor "
               "with ",
               value.dim(),
               " dimension(s).");
+  // item() waits for the GPU. It is only needed to convert the value to another dtype, which has to raise on overflow.
+  if (value.is_mps() && value.scalar_type() == self.scalar_type()) {
+    // The kernels take the value as a constant: it must not change while they write self, nor have an unaligned offset
+    const bool needs_copy = value.is_alias_of(self) || value.storage_offset() != 0;
+    return masked_fill_mps_impl(self, mask, needs_copy ? value.clone() : value);
+  }
   return masked_fill__mps(self, mask, value.item());
 }
 
