@@ -7473,6 +7473,7 @@ for dtype, tol in {tols}.items():
         # Shapes chosen to hit the Metal radix path: 4-byte needs sort_size >= 65536,
         # 2/1-byte needs sort_size > 4096; n_rows >= 32 with 2-byte triggers the
         # small_tg (RTPTG=512) variant. Strided cases exercise non-contiguous input.
+        # Two rows of 600001 values scan their histograms in chunks, the last one partial.
         if mode == "sort" and k_frac != "lo":
             self.skipTest("k_frac only applies to kth/topk")
         if mode == "kth" and descending:
@@ -7480,11 +7481,11 @@ for dtype, tol in {tols}.items():
         if mode in ("kth", "topk") and dtype == torch.bool:
             self.skipTest("kthvalue/topk not supported for bool")
         if torch.tensor([], dtype=dtype).element_size() == 4:
-            cases = [((4, 65536), -1), ((1, 1048576), -1), ((8, 131072), -1),
+            cases = [((4, 65536), -1), ((1, 1048576), -1), ((8, 131072), -1), ((2, 600001), -1),
                      ((4, 8, 65536), 2), ((2, 65536, 4), 1)]
             strided_shape = (4, 131072)
         else:  # 1- and 2-byte share shapes
-            cases = [((4, 8192), -1), ((32, 8192), -1), ((1, 1048576), -1),
+            cases = [((4, 8192), -1), ((32, 8192), -1), ((1, 1048576), -1), ((2, 600001), -1),
                      ((8, 16384), -1), ((2, 8192, 4), 1)]
             strided_shape = (4, 16384)
 
