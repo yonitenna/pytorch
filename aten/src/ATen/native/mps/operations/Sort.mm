@@ -233,7 +233,8 @@ static void sort_radix(const Tensor& input,
           getMPSProfiler().endProfileKernel(count_pso, mpsStream);
 
           if (!use_fused_scan) {
-            const auto scan_dims = std::array<uint32_t, 2>{static_cast<uint32_t>(n_entries), static_cast<uint32_t>(n_chunks)};
+            const auto scan_dims =
+                std::array<uint32_t, 2>{static_cast<uint32_t>(n_entries), static_cast<uint32_t>(n_chunks)};
             const auto chunks = MTLSizeMake(n_chunks, n_rows, 1), chunk_threads = MTLSizeMake(256, 1, 1);
             getMPSProfiler().beginProfileKernel(scan_pso, "radix_scan", {histograms}, mpsStream);
             if (chunked_scan) {
