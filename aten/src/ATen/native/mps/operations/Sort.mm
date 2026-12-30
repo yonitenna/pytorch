@@ -164,6 +164,12 @@ static void sort_radix(const Tensor& input,
   auto idxs_0 = at::empty({n_rows, sort_size}, opts_idx);
   auto idxs_1 = at::empty({n_rows, sort_size}, opts_idx);
   auto histograms = at::empty({n_rows, n_entries}, opts_u32);
+  // One threadgroup scans a short histogram; a long one (many blocks) is scanned in parallel chunks
+  constexpr int kScanChunk = 256 * 16;
+  constexpr int kMinChunkedScan = 1 << 15;
+  const int n_chunks = at::ceil_div(n_entries, kScanChunk);
+  const bool chunked_scan = n_entries >= kMinChunkedScan;
+  auto chunk_sums = chunked_scan ? at::empty({n_rows, n_chunks}, opts_u32) : Tensor();
 
   const auto type_str = scalarToMetalTypeString(values);
   const char* tptg_suffix = small_tg ? "_tptg512" : "";
@@ -227,10 +233,22 @@ static void sort_radix(const Tensor& input,
           getMPSProfiler().endProfileKernel(count_pso, mpsStream);
 
           if (!use_fused_scan) {
+            const auto scan_dims = std::array<uint32_t, 2>{static_cast<uint32_t>(n_entries), static_cast<uint32_t>(n_chunks)};
+            const auto chunks = MTLSizeMake(n_chunks, n_rows, 1), chunk_threads = MTLSizeMake(256, 1, 1);
             getMPSProfiler().beginProfileKernel(scan_pso, "radix_scan", {histograms}, mpsStream);
+            if (chunked_scan) {
+              [enc setComputePipelineState:lib.getPipelineStateForFunc("radix_scan_reduce")];
+              mtl_setArgs(enc, histograms, chunk_sums, scan_dims);
+              [enc dispatchThreadgroups:chunks threadsPerThreadgroup:chunk_threads];
+            }
             [enc setComputePipelineState:scan_pso];
-            mtl_setArgs(enc, histograms, n_entries);
+            mtl_setArgs(enc, chunked_scan ? chunk_sums : histograms, chunked_scan ? n_chunks : n_entries);
             [enc dispatchThreadgroups:MTLSizeMake(1, n_rows, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+            if (chunked_scan) {
+              [enc setComputePipelineState:lib.getPipelineStateForFunc("radix_scan_chunk")];
+              mtl_setArgs(enc, histograms, chunk_sums, scan_dims);
+              [enc dispatchThreadgroups:chunks threadsPerThreadgroup:chunk_threads];
+            }
             getMPSProfiler().endProfileKernel(scan_pso, mpsStream);
           }
         }

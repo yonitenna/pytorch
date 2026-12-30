@@ -3,18 +3,21 @@
 // One full pass over an RBITS-bit digit = three kernels:
 //   radix_count   : per-block digit histograms (rows x digits x n_blocks).
 //   radix_scan    : exclusive scan over the histogram to get global offsets.
+//                   One threadgroup per row; long histograms are summed in
+//                   chunks (radix_scan_reduce), radix_scan runs over the sums
+//                   and radix_scan_chunk finishes every chunk in parallel.
 //                   May be skipped if radix_scatter is launched with FUSED_SCAN
 //                   (small-problem case - the scatter does the scan inline).
 //   radix_scatter : each block sorts its own elements by the current digit
-//                   using a per-bit split, then scatters to global offsets.
+//                   using two-bit splits, then scatters to global offsets.
 // radix_count_scan fuses the count+scan into a single per-row dispatch when
 // n_blocks is small enough to fit a flat histogram in tgmem.
 //
 // Host runs (bits_per_key / RBITS) passes, ping-ponging buffers each pass.
 // The `_final` scatter variant writes long indices for the last pass.
 //
-// Radix is naturally stable: the per-bit split preserves order within zeros
-// and ones, and the global prefix-sum scatter preserves cross-block order.
+// Radix is naturally stable: the two-bit splits preserve order within
+// every bucket, and the global prefix-sum scatter preserves cross-block order.
 // to_radix_key() maps a key to a uint whose natural order matches sort order
 // (handles float sign bits, signed-int two's-complement, and descending).
 #pragma once
@@ -344,6 +347,83 @@ kernel void radix_scan(
   }
 }
 
+// Must match host kScanChunk in Sort.mm.
+constant constexpr uint SCAN_CHUNK_TPTG = 256;
+constant constexpr uint SCAN_CHUNK_EPT = 16;
+
+[[host_name("radix_scan_reduce")]]
+kernel void radix_scan_reduce(
+    const device uint* histograms [[buffer(0)]],
+    device uint* chunk_sums [[buffer(1)]],
+    constant uint2& dims [[buffer(2)]], // entries and chunks per row
+    uint2 tid [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint N_SIMD_GROUPS = SCAN_CHUNK_TPTG / 32;
+  const uint start = (tid.x * SCAN_CHUNK_TPTG + lid) * SCAN_CHUNK_EPT;
+  const uint end = min(start + SCAN_CHUNK_EPT, dims.x);
+  const device uint* rh = histograms + tid.y * dims.x;
+
+  uint sum = 0;
+  for (uint i = start; i < end; ++i)
+    sum += rh[i];
+  sum = simd_sum(sum);
+
+  threadgroup uint simd_totals[N_SIMD_GROUPS];
+  if (lane == 0)
+    simd_totals[simd_id] = sum;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_id == 0) {
+    sum = simd_sum(lane < N_SIMD_GROUPS ? simd_totals[lane] : 0u);
+    if (lane == 0)
+      chunk_sums[tid.y * dims.y + tid.x] = sum;
+  }
+}
+
+[[host_name("radix_scan_chunk")]]
+kernel void radix_scan_chunk(
+    device uint* histograms [[buffer(0)]],
+    const device uint* chunk_offsets [[buffer(1)]],
+    constant uint2& dims [[buffer(2)]], // entries and chunks per row
+    uint2 tid [[threadgroup_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint N_SIMD_GROUPS = SCAN_CHUNK_TPTG / 32;
+  const uint start = (tid.x * SCAN_CHUNK_TPTG + lid) * SCAN_CHUNK_EPT;
+  const uint end = min(start + SCAN_CHUNK_EPT, dims.x);
+  device uint* rh = histograms + tid.y * dims.x;
+
+  uint counts[SCAN_CHUNK_EPT];
+  uint sum = 0;
+  for (uint i = start; i < end; ++i) {
+    counts[i - start] = rh[i];
+    sum += counts[i - start];
+  }
+
+  threadgroup uint simd_totals[N_SIMD_GROUPS];
+  const uint my_prefix = simd_prefix_exclusive_sum(sum);
+  const uint simd_total = simd_sum(sum);
+  if (lane == 0)
+    simd_totals[simd_id] = simd_total;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_id == 0) {
+    const uint p = simd_prefix_exclusive_sum(
+        lane < N_SIMD_GROUPS ? simd_totals[lane] : 0u);
+    if (lane < N_SIMD_GROUPS)
+      simd_totals[lane] = p;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint running =
+      chunk_offsets[tid.y * dims.y + tid.x] + simd_totals[simd_id] + my_prefix;
+  for (uint i = start; i < end; ++i) {
+    rh[i] = running;
+    running += counts[i - start];
+  }
+}
+
 // Must match host kMaxFusedBlocks in Sort.mm.
 constexpr constant int kMaxFusedBlocks = 4;
 template <
@@ -360,7 +440,8 @@ inline void radix_scatter_body(
     threadgroup T* stage_keys,
     threadgroup InIdxT* stage_idxs,
     threadgroup uint* simd_sum_buf,
-    threadgroup uint* tg_total_zeros,
+    threadgroup ushort4* bucket_sums,
+    threadgroup ushort4* bucket_total,
     threadgroup uint* block_offsets,
     threadgroup uint* digit_start,
     threadgroup uint* fused_buf,
@@ -410,55 +491,45 @@ inline void radix_scatter_body(
     }
   }
 
-  for (int bit = 0; bit < RBITS; ++bit) {
-    bool bits[EPT];
-    uint my_zeros = 0;
+  // Split by two bits a round, counting the four buckets in one vector
+  for (int bit = 0; bit < RBITS; bit += 2) {
+    ushort buckets[EPT];
+    ushort4 counts = 0;
 #pragma unroll
     for (int i = 0; i < EPT; ++i) {
       if (uint(i) < my_active_count) {
-        uint d = (to_radix_key(local_keys[i], desc) >> shift) & RMASK;
-        bits[i] = (d >> bit) & 1;
-        if (!bits[i])
-          ++my_zeros;
-      } else {
-        bits[i] = false;
+        buckets[i] = (to_radix_key(local_keys[i], desc) >> (shift + bit)) & 3;
+        counts[buckets[i]]++;
       }
     }
-
-    uint simd_prefix_val = simd_prefix_exclusive_sum(my_zeros);
-    uint simd_total = simd_sum(my_zeros);
+    const ushort4 simd_prefix = simd_prefix_exclusive_sum(counts);
+    const ushort4 simd_total = simd_sum(counts);
     if (lane == 0)
-      simd_sum_buf[simd_id] = simd_total;
+      bucket_sums[simd_id] = simd_total;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
     if (simd_id == 0) {
-      uint t = (lane < uint(MAX_SIMD_GROUPS)) ? simd_sum_buf[lane] : 0u;
-      uint p = simd_prefix_exclusive_sum(t);
+      const ushort4 t =
+          lane < uint(MAX_SIMD_GROUPS) ? bucket_sums[lane] : ushort4(0);
+      const ushort4 p = simd_prefix_exclusive_sum(t);
       if (lane < uint(MAX_SIMD_GROUPS))
-        simd_sum_buf[lane] = p;
+        bucket_sums[lane] = p;
       if (lane == uint(MAX_SIMD_GROUPS - 1))
-        *tg_total_zeros = p + t;
+        *bucket_total = p + t;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    uint my_zero_prefix = simd_sum_buf[simd_id] + simd_prefix_val;
-    uint total_zeros = *tg_total_zeros;
-    uint my_one_prefix = my_active_start - my_zero_prefix;
-
-    uint next_zero = my_zero_prefix;
-    uint next_one = total_zeros + my_one_prefix;
-
+    const ushort4 total = *bucket_total;
+    ushort4 next = bucket_sums[simd_id] + simd_prefix +
+        ushort4(0, total.x, total.x + total.y, total.x + total.y + total.z);
 #pragma unroll
     for (int i = 0; i < EPT; ++i) {
       if (uint(i) < my_active_count) {
-        uint new_pos = bits[i] ? next_one++ : next_zero++;
+        const ushort new_pos = next[buckets[i]]++;
         stage_keys[new_pos] = local_keys[i];
         stage_idxs[new_pos] = local_idxs[i];
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (bit < RBITS - 1) {
+    if (bit < RBITS - 2) {
 #pragma unroll
       for (int i = 0; i < EPT; ++i) {
         if (uint(i) < my_active_count) {
@@ -571,7 +642,8 @@ kernel void radix_scatter(
   threadgroup T stage_keys[ELEMS_PER_TG];
   threadgroup InIdxT stage_idxs[ELEMS_PER_TG];
   threadgroup uint simd_sum_buf[MAX_SIMD_GROUPS];
-  threadgroup uint tg_total_zeros;
+  threadgroup ushort4 bucket_sums[MAX_SIMD_GROUPS];
+  threadgroup ushort4 bucket_total;
   threadgroup uint block_offsets[RSIZE];
   threadgroup uint digit_start[RSIZE];
   threadgroup uint fused_buf[FUSED_BUF_SIZE];
@@ -583,7 +655,8 @@ kernel void radix_scatter(
       stage_keys,
       stage_idxs,
       simd_sum_buf,
-      &tg_total_zeros,
+      bucket_sums,
+      &bucket_total,
       block_offsets,
       digit_start,
       fused_buf,

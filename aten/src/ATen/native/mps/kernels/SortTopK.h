@@ -244,7 +244,8 @@ kernel void radix_scatter_topk(
   threadgroup T stage_keys[ELEMS_PER_TG];
   threadgroup InIdxT stage_idxs[ELEMS_PER_TG];
   threadgroup uint simd_sum_buf[MAX_SIMD_GROUPS];
-  threadgroup uint tg_total_zeros;
+  threadgroup ushort4 bucket_sums[MAX_SIMD_GROUPS];
+  threadgroup ushort4 bucket_total;
   threadgroup uint block_offsets[RSIZE];
   threadgroup uint digit_start[RSIZE];
   threadgroup uint fused_buf[FUSED_BUF_SIZE];
@@ -256,7 +257,8 @@ kernel void radix_scatter_topk(
       stage_keys,
       stage_idxs,
       simd_sum_buf,
-      &tg_total_zeros,
+      bucket_sums,
+      &bucket_total,
       block_offsets,
       digit_start,
       fused_buf,
