@@ -7,6 +7,7 @@
 #include <ATen/native/mps/Copy.h>
 #include <ATen/native/mps/OperationUtils.h>
 #include <ATen/native/mps/kernels/Copy.h>
+#include <ATen/ops/from_blob.h>
 #include <ATen/ops/imag.h>
 #include <ATen/ops/neg.h>
 #include <ATen/ops/real.h>
@@ -225,9 +226,12 @@ static bool gpu_uses_pinned_memory(const Tensor& cpu_tensor) {
 
 // Waits for the stream like a blocking blit does, then reads a small src from the CPU instead of encoding the blit. If
 // all work has already finished, there is nothing to wait for either.
-static bool try_copy_from_mps_on_cpu(const Tensor& dst, const Tensor& src) {
+// A src that is not one flat run, like a column or z.real, is copied through a CPU view of its memory.
+static bool try_copy_from_mps_on_cpu(const Tensor& dst, const Tensor& src, bool is_flat) {
   constexpr size_t kMaxBytes = 8 << 20; // The GPU copies into pinned memory faster from 16 MB
-  if (src.nbytes() > kMaxBytes || getMPSProfiler().isCopyProfilingEnabled()) {
+  constexpr int64_t kMaxStridedNumel = 1 << 16;
+  if (src.nbytes() > kMaxBytes || (!is_flat && src.numel() > kMaxStridedNumel) ||
+      getMPSProfiler().isCopyProfilingEnabled()) {
     return false;
   }
   MPSStream* stream = getCurrentMPSStream();
@@ -245,6 +249,19 @@ static bool try_copy_from_mps_on_cpu(const Tensor& dst, const Tensor& src) {
   dispatch_sync_with_rethrow(stream->queue(), ^() {
     stream->checkLastError();
   });
+  if (!is_flat) {
+    if (dst.storage().data() == ptr) {
+      return false; // dst aliases src, which the GPU path copies through a temporary
+    }
+    auto view = at::from_blob(static_cast<char*>(const_cast<void*>(ptr)) + src.storage_offset() * src.itemsize(),
+                              src.sizes(),
+                              src.strides(),
+                              src.scalar_type());
+    view._set_conj(src.is_conj());
+    view._set_neg(src.is_neg());
+    dst.copy_(view);
+    return true;
+  }
   // dst may alias src, as pinned memory is an MPS buffer too
   std::memmove(
       dst.mutable_data_ptr(), static_cast<const char*>(ptr) + src.storage_offset() * src.itemsize(), src.nbytes());
@@ -266,7 +283,9 @@ static at::Tensor& copy_from_mps_(at::Tensor& dst_, const at::Tensor& src_, bool
   // so a conj/neg difference between the two sides has to be resolved by the gather instead.
   const bool sameBits = src_.is_conj() == dst_.is_conj() && src_.is_neg() == dst_.is_neg();
   const bool direct_copy = dst_.strides() == src_.strides() && is_dense_in_storage(src_) && sameBits;
-  if (direct_copy && !non_blocking && src_.dtype() == dst_.dtype() && try_copy_from_mps_on_cpu(dst_, src_)) {
+  // Only a direct copy can be non-blocking
+  if (src_.dtype() == dst_.dtype() && (!direct_copy || !non_blocking) &&
+      try_copy_from_mps_on_cpu(dst_, src_, direct_copy)) {
     return dst_;
   }
   if (!direct_copy) {
